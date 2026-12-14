@@ -37,9 +37,9 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 # Bump when parse_transcript output changes, so cached sessions are re-parsed once.
-PARSER_VERSION = 2
+PARSER_VERSION = 3
 
 # ---------------------------------------------------------------- config ----
 
@@ -333,37 +333,64 @@ def sanitize(name: str, limit: int = 70) -> str:
     return name.strip(" .") or "untitled"
 
 
+# (hints, pattern): a pattern only runs when one of its lowercase hints occurs in
+# the text. A scan per pattern over every message was most of the parse time.
 SECRET_PATTERNS = [
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"),          # GitHub classic tokens
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),        # GitHub fine-grained
-    re.compile(r"\bsk-ant-[A-Za-z0-9\-_]{20,}"),          # Anthropic
-    re.compile(r"\bsk-[A-Za-z0-9\-_]{32,}"),              # OpenAI-style, incl. sk-proj-
-    re.compile(r"\bnvapi-[A-Za-z0-9\-_]{20,}"),           # NVIDIA
-    re.compile(r"\bmko_[A-Za-z0-9_]{16,}"),               # Meko
-    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),                 # Hugging Face
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),       # Slack
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),         # AWS key id
-    re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),            # Google API
-    re.compile(r"\bey[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWT
-    re.compile(r"\bsbp_[A-Za-z0-9]{20,}"),                # Supabase
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),  # PEM keys
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-_.=~+/]{20,}"),  # HTTP bearer tokens
-    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]{3,}(?=@)"),  # user:password@ in URLs
+    (("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), r"\bgh[pousr]_[A-Za-z0-9]{16,}"),  # GitHub classic tokens
+    (("github_pat_",), r"\bgithub_pat_[A-Za-z0-9_]{20,}"),              # GitHub fine-grained
+    (("glpat-",), r"\bglpat-[A-Za-z0-9\-_]{20,}"),                      # GitLab
+    (("sk-",), r"\bsk-ant-[A-Za-z0-9\-_]{20,}"),                        # Anthropic
+    (("sk-",), r"\bsk-[A-Za-z0-9\-_]{32,}"),                            # OpenAI-style, incl. sk-proj-
+    (("k_live_", "k_test_"), r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"),  # Stripe secret/restricted
+    (("nvapi-",), r"\bnvapi-[A-Za-z0-9\-_]{20,}"),                      # NVIDIA
+    (("mko_",), r"\bmko_[A-Za-z0-9_]{16,}"),                            # Meko
+    (("hf_",), r"\bhf_[A-Za-z0-9]{30,}"),                               # Hugging Face
+    (("gsk_",), r"\bgsk_[A-Za-z0-9]{20,}"),                             # Groq
+    (("npm_",), r"\bnpm_[A-Za-z0-9]{36}\b"),                            # npm
+    (("xox",), r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),                     # Slack
+    (("hooks.slack.com",), r"hooks\.slack\.com/services/[A-Za-z0-9/]+"),  # Slack webhook
+    (("/api/webhooks/",), r"/api/webhooks/\d+/[A-Za-z0-9\-_]+"),        # Discord webhook
+    (("akia", "asia"), r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),               # AWS key id
+    (("aiza",), r"\bAIza[0-9A-Za-z\-_]{35}\b"),                         # Google API
+    (("ya29.",), r"\bya29\.[A-Za-z0-9\-_]{20,}"),                       # Google OAuth access token
+    (("sg.",), r"\bSG\.[A-Za-z0-9\-_]{16,}\.[A-Za-z0-9\-_]{16,}"),      # SendGrid
+    ((":aa",), r"\b\d{8,10}:AA[A-Za-z0-9\-_]{30,}"),                    # Telegram bot
+    (("eyj",), r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWT
+    (("sbp_",), r"\bsbp_[A-Za-z0-9]{20,}"),                             # Supabase
+    # PEM key; one cut off before its END line is redacted to the end of the text
+    (("private key-----",), r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"),
+    (("bearer",), r"(?i)\bBearer\s+[A-Za-z0-9\-_.=~+/]{20,}"),          # HTTP bearer tokens
+    (("authorization",), r"(?i)\bAuthorization:\s*Basic\s+[A-Za-z0-9+/=]{12,}"),  # HTTP basic auth
+    (("://",), r"(?<=://)[^/\s:@]+:[^/\s@]{3,}(?=@)"),                  # user:password@ in URLs
 ]
-# KEY=value where the name mentions a secret, e.g. AWS_SECRET_ACCESS_KEY, MY_API_KEY, "token": "..."
-SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|password|passwd|token)[A-Za-z0-9_]*)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9\-_/+]{16,}['\"]?")
+SECRET_PATTERNS = [(hints, re.compile(p)) for hints, p in SECRET_PATTERNS]
+# NAME=value where the name mentions a secret: AWS_SECRET_ACCESS_KEY=..., "token": "...".
+# Passwords are often short, so they get a lower length floor.
+_VALUE = r"['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9\-_/+=.~!@#$%%^&*]{%d,}['\"]?"
+SECRET_ASSIGNMENTS = [
+    (("key", "secret", "token", "credential"), re.compile(
+        r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|credential)[A-Za-z0-9_]*)"
+        + _VALUE % 16)),
+    (("passw",), re.compile(r"(?i)\b([A-Za-z0-9_]*(?:password|passwd)[A-Za-z0-9_]*)" + _VALUE % 6)),
+]
+REDACTED = "«redacted-secret»"
 
 
 def redact(t: str) -> str:
-    for pat in SECRET_PATTERNS:
-        t = pat.sub("«redacted-secret»", t)
-    return SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}=«redacted-secret»", t)
+    low = t.lower()
+    for hints, pat in SECRET_PATTERNS:
+        if any(h in low for h in hints):
+            t = pat.sub(REDACTED, t)
+    for hints, pat in SECRET_ASSIGNMENTS:
+        if any(h in low for h in hints):
+            t = pat.sub(lambda m: f"{m.group(1)}={REDACTED}", t)
+    return t
 
 
 def clean_text(t: str) -> str:
-    for pat in NOISE_PATTERNS:
-        t = pat.sub("", t)
+    if "<" in t or "Caveat:" in t:
+        for pat in NOISE_PATTERNS:
+            t = pat.sub("", t)
     return redact(t).strip()
 
 
@@ -468,19 +495,21 @@ def parse_transcript(path: str) -> dict | None:
                 continue
             try:
                 d = json.loads(line)
-            except Exception:
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
                 continue
 
             ty = d.get("type")
 
-            if ty == "ai-title" and d.get("aiTitle"):
+            if ty == "ai-title" and isinstance(d.get("aiTitle"), str):
                 title = d["aiTitle"]
                 continue
-            if ty == "custom-title" and d.get("customTitle"):
+            if ty == "custom-title" and isinstance(d.get("customTitle"), str):
                 custom_title = d["customTitle"]
                 continue
-            if ty == "frame-link" and d.get("frameUrl"):
-                artifacts.append(d["frameUrl"])
+            if ty == "frame-link" and isinstance(d.get("frameUrl"), str):
+                artifacts.append(redact(d["frameUrl"]))
                 continue
             if ty not in ("user", "assistant"):
                 continue
@@ -499,13 +528,14 @@ def parse_transcript(path: str) -> dict | None:
             if d.get("isMeta") or d.get("isApiErrorMessage"):
                 continue
 
-            msg = d.get("message") or {}
+            msg = d.get("message")
+            msg = msg if isinstance(msg, dict) else {}
             content = msg.get("content")
-            if msg.get("model"):
+            if isinstance(msg.get("model"), str):
                 models[msg["model"]] += 1
-            usage = msg.get("usage") or {}
-            if usage:
-                out_tokens[msg.get("id") or d.get("uuid") or len(out_tokens)] = usage.get("output_tokens") or 0
+            usage = msg.get("usage")
+            if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+                out_tokens[msg.get("id") or d.get("uuid") or len(out_tokens)] = usage["output_tokens"]
 
             texts = []
             if isinstance(content, str):
@@ -515,14 +545,14 @@ def parse_transcript(path: str) -> dict | None:
                     if not isinstance(b, dict):
                         continue
                     bt = b.get("type")
-                    if bt == "text":
-                        texts.append(b.get("text") or "")
+                    if bt == "text" and isinstance(b.get("text"), str):
+                        texts.append(b["text"])
                     elif bt == "tool_use":
-                        name = b.get("name") or "tool"
+                        name = str(b.get("name") or "tool")
                         tool_totals[name] += 1
                         pending_tools[name] += 1
-                        inp = b.get("input") or {}
-                        fp = inp.get("file_path") or inp.get("notebook_path")
+                        inp = b.get("input")
+                        fp = (inp.get("file_path") or inp.get("notebook_path")) if isinstance(inp, dict) else None
                         if isinstance(fp, str):
                             files_touched[fp] += 1
                     elif bt == "image":
@@ -948,13 +978,13 @@ def read_memory_files(src_dir: str, project: str, w: VaultWriter, taken: set,
     if not os.path.isdir(mem_dir):
         return out
     p_safe = sanitize(project)
-    for fn in sorted(os.listdir(mem_dir)):
+    for fn in sorted(listdir(mem_dir, w)):
         if not fn.endswith(".md") or fn.upper() == "MEMORY.MD":
             continue
         src = os.path.join(mem_dir, fn)
         try:
             with open(src, encoding="utf-8", errors="replace") as f:
-                raw = f.read()
+                raw = redact(f.read())     # before name/description reach the project note
         except OSError:
             continue
         name = re.search(r"^name:\s*(.+)$", raw, re.M)
@@ -986,7 +1016,7 @@ def read_memory_files(src_dir: str, project: str, w: VaultWriter, taken: set,
                 i += 1
         taken.add(note)
         owners[os.path.join(folder, note + ".md")] = src
-        body = add_vault_tags(redact(raw), project)
+        body = add_vault_tags(raw, project)
         body += f"\n\n---\n*Memory of [[{project}]] · [[Home]]*\n"
         w.write(("Memory", p_safe, note + ".md"), body)
         out.append({
@@ -1060,12 +1090,51 @@ def note_session_id(path: str):
     return m.group(1) if m else None
 
 
+def listdir(path: str, w: VaultWriter) -> list:
+    try:
+        return os.listdir(path)
+    except OSError as e:
+        w.skipped.append((path, f"unreadable: {e.strerror or e}"))
+        return []
+
+
+def parse_job(path: str):
+    """(parsed, None), or (None, error) for a transcript the parser cannot handle,
+    so one odd file never stops the whole sync."""
+    try:
+        return parse_transcript(path), None
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+PARALLEL_BYTES = 64 << 20   # below this, starting worker processes costs more than it saves
+
+
+def parse_many(jobs: list):
+    """Yield parse_job(path) for each (path, size), in order. Large batches (a first
+    sync, --full, a parser upgrade) use every core."""
+    paths = [p for p, _ in jobs]
+    if len(paths) > 1 and sum(size for _, size in jobs) > PARALLEL_BYTES:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            ex = ProcessPoolExecutor(min(len(paths), os.cpu_count() or 1))
+        except (ImportError, NotImplementedError, OSError):
+            ex = None                     # no process support here: parse serially
+        if ex:
+            try:
+                yield from ex.map(parse_job, paths)
+                return
+            finally:
+                ex.shutdown(cancel_futures=True)
+    yield from map(parse_job, paths)
+
+
 def run(vault: str, claude_dir: str, full: bool = False, dry_run: bool = False,
         quiet: bool = False) -> dict:
     """One sync. Returns a summary dict (also used by the tests)."""
     w = VaultWriter(vault, dry_run=dry_run)
     summary = {"code": 0, "writer": w, "parsed": 0, "cached": 0, "retained": 0,
-               "sessions": 0, "projects": 0}
+               "sessions": 0, "projects": 0, "started": time.monotonic()}
 
     if not os.path.isdir(claude_dir):
         print(f"No Claude project history at {claude_dir}", file=sys.stderr)
@@ -1130,39 +1199,53 @@ def run(vault: str, claude_dir: str, full: bool = False, dry_run: bool = False,
         b["notes"].add(note)
         return note
 
-    seen = set()
-    for dirname in sorted(os.listdir(claude_dir)):
+    listing = []                          # (folder, project, [(transcript, signature)])
+    for dirname in sorted(listdir(claude_dir, w)):
         src_dir = os.path.join(claude_dir, dirname)
         if not os.path.isdir(src_dir):
             continue
-        dir_project = pretty_project(dirname)
-
-        for fn in sorted(f for f in os.listdir(src_dir) if f.endswith(".jsonl")):
+        files = []
+        for fn in sorted(f for f in listdir(src_dir, w) if f.endswith(".jsonl")):
             fp = os.path.join(src_dir, fn)
             try:
                 st = os.stat(fp)
             except OSError:
                 continue
-            key = fp
+            files.append((fp, [st.st_size, int(st.st_mtime), PARSER_VERSION]))
+        listing.append((src_dir, pretty_project(dirname), files))
+
+    def fresh(key, sig) -> bool:
+        """Unchanged since the last run: a cached session, or a transcript known to be empty."""
+        prev = cache.get(key)
+        return state.get(key) == sig and key not in reparse and (not isinstance(prev, dict) or bool(prev.get("note")))
+
+    # Parsed in this same order below, so results can stream from worker processes.
+    results = parse_many([(key, sig[0]) for _, _, files in listing for key, sig in files if not fresh(key, sig)])
+
+    seen = set()
+    for src_dir, dir_project, files in listing:
+        for key, sig in files:
             seen.add(key)
-            sig = [st.st_size, int(st.st_mtime), PARSER_VERSION]
             prev = cache.get(key) if isinstance(cache.get(key), dict) else None
             # A session keeps the project (and note) it was first filed under.
             project = prev["project"] if prev and prev.get("project") else dir_project
             b = bucket(project)
 
-            if prev and prev.get("note") and state.get(key) == sig and key not in reparse:
-                b["sessions"].append(hydrate(prev))
-                summary["cached"] += 1
+            if fresh(key, sig):
+                if prev:
+                    b["sessions"].append(hydrate(prev))
+                    summary["cached"] += 1
                 continue
 
-            parsed = parse_transcript(fp)
+            parsed, err = next(results)
+            if err:
+                w.skipped.append((key, f"could not parse ({err}); kept the previous note, will retry"))
             if not parsed:
                 if prev and prev.get("note"):
                     # unreadable right now: keep listing it, retry next run
                     b["sessions"].append(hydrate(prev))
                     summary["retained"] += 1
-                else:
+                elif not err:
                     state[key] = sig
                 continue
             summary["parsed"] += 1
@@ -1242,7 +1325,6 @@ def run(vault: str, claude_dir: str, full: bool = False, dry_run: bool = False,
         totals["prompts"] += sum(s["user_msgs"] for s in sessions)
         totals["tools"] += sum(sum(s["tools"].values()) for s in sessions)
         totals["tokens"] += sum(s["tokens_out"] for s in sessions)
-        log(quiet, f"  {b['name']}: {len(sessions)} sessions, {len(memories)} memories")
 
     recent = sorted([s for s in all_sessions if s["first_ts"]],
                     key=lambda s: s["first_ts"], reverse=True)[:12]
@@ -1262,20 +1344,43 @@ def run(vault: str, claude_dir: str, full: bool = False, dry_run: bool = False,
     w.write_json((".sync", "memories.json"), mem_owners)
 
     summary.update(sessions=totals["sessions"], projects=len(all_projects))
-    log(quiet, f"\nVault: {w.vault}")
-    log(quiet, f"{totals['sessions']} sessions · {totals['prompts']} prompts · "
-               f"{len(all_projects)} projects · parsed {summary['parsed']}, cached {summary['cached']}, "
-               f"kept {summary['retained']}")
-    if dry_run:
-        log(quiet, f"\nDRY RUN: nothing was written. Would create {len(w.created)} file(s), "
-                   f"update {len(w.updated)}, leave {w.unchanged} unchanged.")
-        for p in w.created:
-            log(quiet, f"  + {p}")
-        for p in w.updated:
-            log(quiet, f"  ~ {p}")
+    report(w, summary, totals["sessions"], len(all_projects), quiet)
+    return summary
+
+
+SHOWN_CHANGES = 20
+
+
+def report(w: VaultWriter, summary: dict, sessions: int, projects: int, quiet: bool) -> None:
+    """What a person running the sync wants to know: where, how much, what changed, what needs a look."""
+    # bookkeeping files change on every run; listing them would hide the notes that did
+    def note(p):
+        return not p.startswith(".sync" + os.sep) and p != os.path.join("Meta", "Sync Log.md")
+    created = [p for p in w.created if note(p)]
+    updated = [p for p in w.updated if note(p)]
+    vault = w.vault.replace(HOME, "~", 1) if w.vault.startswith(HOME + os.sep) else w.vault
+    secs = time.monotonic() - summary["started"]
+
+    def notes(n):
+        return f"{n} note{'' if n == 1 else 's'}"
+
+    log(quiet, f"{'Dry run (nothing written) for' if w.dry_run else 'Synced'} {vault}")
+    log(quiet, f"  {sessions} sessions in {projects} projects · {summary['parsed']} parsed, "
+               f"{summary['cached']} unchanged, {summary['retained']} kept from earlier syncs · {secs:.1f}s")
+    if w.dry_run:
+        log(quiet, f"  Would create {notes(len(created))} and update {len(updated)}")
+    elif created or updated:
+        log(quiet, f"  {notes(len(created))} created, {len(updated)} updated")
+    else:
+        log(quiet, "  Vault is up to date")
+    changes = [f"  + {p}" for p in created] + [f"  ~ {p}" for p in updated]
+    shown = changes if w.dry_run else changes[:SHOWN_CHANGES]
+    for line in shown:
+        log(quiet, line)
+    if len(changes) > len(shown):
+        log(quiet, f"  … and {len(changes) - len(shown)} more")
     for p, why in w.skipped:
         print(f"sync: skipped {p}: {why}", file=sys.stderr)
-    return summary
 
 
 def main(argv=None) -> int:
@@ -1285,19 +1390,31 @@ def main(argv=None) -> int:
                     help=f"Claude Code projects folder (default: {CLAUDE_PROJECTS})")
     ap.add_argument("--full", action="store_true", help="re-parse every transcript, ignoring the size/mtime cache")
     ap.add_argument("--dry-run", "-n", action="store_true", help="report what would change; write nothing")
-    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--quiet", "-q", action="store_true", help="print only problems (for hooks)")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
+    # a console that cannot show "·" or an emoji title must not stop the sync
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     vault = os.path.abspath(os.path.expanduser(args.vault))
     claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
-    if args.dry_run:
-        return run(vault, claude_dir, full=args.full, dry_run=True, quiet=args.quiet)["code"]
-    if not os.path.isdir(claude_dir):
-        print(f"No Claude project history at {claude_dir}", file=sys.stderr)
+    try:
+        if args.dry_run:
+            return run(vault, claude_dir, full=args.full, dry_run=True, quiet=args.quiet)["code"]
+        if not os.path.isdir(claude_dir):
+            print(f"No Claude project history at {claude_dir}", file=sys.stderr)
+            return 1
+        with VaultLock(vault):
+            return run(vault, claude_dir, full=args.full, quiet=args.quiet)["code"]
+    except OSError as e:
+        # every write is atomic, so a failure here leaves each note either old or new, never torn
+        print(f"sync: stopped: {e.strerror or e}{': ' + e.filename if e.filename else ''}", file=sys.stderr)
         return 1
-    with VaultLock(vault):
-        return run(vault, claude_dir, full=args.full, quiet=args.quiet)["code"]
+    except KeyboardInterrupt:
+        print("sync: interrupted; finished notes are saved, the next run picks up the rest", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

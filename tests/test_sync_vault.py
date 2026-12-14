@@ -135,7 +135,7 @@ class BasicSync(Base):
         out = subprocess.run([sys.executable, os.path.join(ROOT, "sync_vault.py"), "--vault", self.vault,
                               "--claude-dir", self.claude, "--dry-run"], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("DRY RUN", out.stdout)
+        self.assertIn("Dry run (nothing written)", out.stdout)
         self.assertFalse(os.path.exists(self.vault))
 
 
@@ -374,6 +374,162 @@ class Redaction(unittest.TestCase):
                 sv.run(vault, claude, quiet=True)
             self.assertNotIn(key, "".join(v.decode("utf-8", "replace") for v in tree(vault).values()))
 
+
+class RedactionCoverage(unittest.TestCase):
+    """Every supported format is caught, and ordinary prose and code are left alone."""
+
+    SECRETS = {
+        "gitlab": "glpat-" + "aB3_dE6-gH9j" * 2,
+        "stripe": "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc",
+        "stripe-restricted": "rk_test_" + "51H8xYzAbCdEfGhIjKlMn",
+        "npm": "npm_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+        "groq": "gsk_" + "Qw9Er8Ty7Ui6Op5As4Df3Gh",
+        "google-oauth": "ya29." + "a0AfH6SMBx_Kq9-Lw8Zp7Yr6",
+        "sendgrid": "SG." + "ngeVfQFYQlKU0ufo8x5d1A" + "." + "TwL2iGABf9DHoTf-09kqeF8tAmbihYzrnopKc-1s5cr",
+        "telegram": "123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+        "slack-webhook": "https://hooks.slack.com/services/" + "T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+        "discord-webhook": "https://discord.com/api/webhooks/" + "123456789012345678/AbCdEfGhIjKlMnOpQrStUv",
+        "jwt": "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "supabase": "sbp_" + "0123456789abcdefABCDEF0123",
+        "google-api": "AIza" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY",
+        "anthropic": "sk-ant-api03-" + "Xy9_Zw8-Vu7Ts6Rq5Po4Nm3Lk2",
+        "slack-bot": "xoxb-" + "123456789012-1234567890123-AbCdEfGh",
+    }
+
+    def test_every_format_is_redacted_where_it_appears(self):
+        for kind, secret in self.SECRETS.items():
+            for text in (secret, f"key: {secret}.", f"`{secret}`", f'{{"k": "{secret}"}}', f"({secret})"):
+                out = sv.redact(text)
+                self.assertNotIn(secret, out, f"{kind} in {text!r}")
+                self.assertIn(sv.REDACTED, out, kind)
+
+    def test_hints_are_case_insensitive(self):
+        for text in ("authorization: BEARER " + "Zz9" * 10, "AUTHORIZATION: Basic dXNlcjpwYXNzd29yZDEyMw=="):
+            self.assertIn(sv.REDACTED, sv.redact(text), text)
+        self.assertNotIn("dXNlcjpwYXNzd29yZDEyMw", sv.redact("Authorization: Basic dXNlcjpwYXNzd29yZDEyMw=="))
+
+    def test_passwords_with_punctuation_or_short_length(self):
+        for text, secret in (("DB_PASSWORD=Sup3r$ecret!Pass2024", "Sup3r$ecret"),
+                             ('password: "hunter2!x"', "hunter2"),
+                             ("MYSQL_ROOT_PASSWD = tr0ub4dor&3", "tr0ub4dor"),
+                             ("API_TOKEN=abc.def~ghi/jkl+mno=pqr", "abc.def"),
+                             ("SECRET_KEY='django-insecure-^x7!k@q#w$e%r'", "django-insecure")):
+            out = sv.redact(text)
+            self.assertNotIn(secret, out, text)
+            self.assertIn(sv.REDACTED, out, text)
+
+    def test_private_key_cut_off_before_its_end_line(self):
+        out = sv.redact("here:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQyNTUxOQAAACD")
+        self.assertTrue(out.startswith("here:"))
+        for part in ("b3BlbnNzaC1rZXktdjEAAAAA", "QyNTUxOQAAACD"):
+            self.assertNotIn(part, out)
+
+    def test_ordinary_text_and_code_are_untouched(self):
+        for text in ("The password policy needs review before launch.",
+                     "max_tokens = 4096 and temperature = 0.2",
+                     "Use scikit-learn; see sk-learn docs. The asia-south1 region is close.",
+                     "Commit 3f9a2c7e1b4d8f0a6e5c2b1d9f8e7a6c5b4d3e2f fixed it.",
+                     "Session 0485ad9e-b7b8-4dd1-9c65-3352ca87a716 in /Users/me/Projects/app/main.py",
+                     "Key insight: the token count was triple-counted.",
+                     "https://example.com/docs/page?id=42",
+                     "They keyed the map by session id."):
+            self.assertEqual(sv.redact(text), text)
+
+    def test_redaction_is_idempotent(self):
+        text = " ".join(self.SECRETS.values()) + " DB_PASSWORD=hunter2!xyz"
+        once = sv.redact(text)
+        self.assertEqual(sv.redact(once), once)
+
+
+class RedactionInTheVault(Base):
+    def test_memory_description_secret_never_reaches_the_project_note(self):
+        key = "mko_" + "Lq2w" * 6
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.memory("C--CLAUDE-PROJECTS-alpha", "k.md", "meko-setup", desc=f"Meko key is {key}")
+        self.sync()
+        self.assertNotIn(key, "".join(v.decode("utf-8", "replace") for v in tree(self.vault).values()))
+        self.assertIn(sv.REDACTED, self.read("Projects", "alpha.md"))
+
+    def test_artifact_links_are_redacted(self):
+        d = os.path.join(self.claude, "C--CLAUDE-PROJECTS-alpha")
+        os.makedirs(d)
+        with open(os.path.join(d, "s1.jsonl"), "w") as f:
+            f.write(line("user", "Please publish the dashboard", "2026-12-01T10:00:00Z") + "\n")
+            f.write(json.dumps({"type": "frame-link", "frameUrl": "https://x.dev/a?access_token=" + "Tk7" * 8}) + "\n")
+        self.sync()
+        note = self.read("Sessions", "alpha", self.session_notes("alpha")[0])
+        self.assertIn("Artifact: https://x.dev/a?access_token=", note)
+        self.assertNotIn("Tk7Tk7Tk7", note)
+
+
+class Robustness(Base):
+    def test_odd_records_are_skipped_not_fatal(self):
+        d = os.path.join(self.claude, "C--CLAUDE-PROJECTS-alpha")
+        os.makedirs(d)
+        odd = ["[1, 2]", "42", '"text"', "{not json", json.dumps({"type": "user", "message": "flat string"}),
+               json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": {"x": 1}},
+                           {"type": "tool_use", "name": {"x": 1}, "input": "Bash"}], "usage": "lots"}}),
+               json.dumps({"type": "ai-title", "aiTitle": ["not", "a", "string"]})]
+        with open(os.path.join(d, "s1.jsonl"), "w") as f:
+            f.write("\n".join(odd + [line("user", "Please build the telemetry parser", "2026-12-01T10:00:00Z")]))
+        s = sv.parse_transcript(os.path.join(d, "s1.jsonl"))
+        self.assertEqual((s["title"], s["user_msgs"]), ("Please build the telemetry parser", 1))
+
+    def test_a_transcript_the_parser_chokes_on_is_reported_and_retried(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        bad = self.transcript("C--CLAUDE-PROJECTS-alpha", "s2", "Now add the export feature", day="2026-11-02")
+        real = sv.parse_transcript
+
+        def flaky(path):
+            if path == bad:
+                raise RuntimeError("unexpected record")
+            return real(path)
+        sv.parse_transcript = flaky
+        try:
+            s = self.sync()
+        finally:
+            sv.parse_transcript = real
+        self.assertEqual(s["code"], 0)
+        self.assertIn("could not parse (RuntimeError: unexpected record)", s["stderr"])
+        self.assertEqual(self.session_notes("alpha"), ["2026-11-01 Please build the telemetry parser.md"])
+        self.assertEqual(self.sync()["parsed"], 1)         # retried once the parser copes
+        self.assertEqual(len(self.session_notes("alpha")), 2)
+
+    def test_empty_transcripts_are_not_reparsed_every_run(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        with open(os.path.join(self.claude, "C--CLAUDE-PROJECTS-alpha", "empty.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "summary", "summary": "nothing"}) + "\n")
+        self.assertEqual(self.sync()["parsed"], 1)
+        self.assertEqual(self.sync()["parsed"], 0)
+
+    def test_parallel_parse_matches_serial(self):
+        for i in range(4):
+            self.transcript(f"C--CLAUDE-PROJECTS-p{i % 2}", f"s{i}", f"Please build feature number {i}",
+                            day=f"2026-11-0{i + 1}")
+        jobs = [(p, os.path.getsize(p)) for p in sorted(
+            os.path.join(r, f) for r, _, fs in os.walk(self.claude) for f in fs)]
+        serial = list(sv.parse_many(jobs))
+        old = sv.PARALLEL_BYTES
+        sv.PARALLEL_BYTES = 0
+        try:
+            parallel = list(sv.parse_many(jobs))
+        finally:
+            sv.PARALLEL_BYTES = old
+        self.assertEqual([(p["title"], p["user_msgs"]) for p, _ in parallel],
+                         [(p["title"], p["user_msgs"]) for p, _ in serial])
+
+    def test_cli_reports_changed_notes_then_up_to_date(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        cmd = [sys.executable, os.path.join(ROOT, "sync_vault.py"), "--vault", self.vault, "--claude-dir", self.claude]
+        first = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("+ " + os.path.join("Sessions", "alpha", "2026-11-01 Please build the telemetry parser.md"),
+                      first.stdout)
+        self.assertNotIn(".sync", first.stdout)
+        second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertIn("Vault is up to date", second.stdout)
+        quiet = subprocess.run(cmd + ["--quiet"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(quiet.stdout, "")
 
 class ProjectNames(unittest.TestCase):
     def test_pretty_project(self):

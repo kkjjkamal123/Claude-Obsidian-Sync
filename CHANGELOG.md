@@ -1,5 +1,45 @@
 # Changelog: sync_vault.py
 
+## 1.3.0 (2026-12-15)
+
+### Faster
+- **First syncs and `--full` use every core.** Transcripts are parsed in parallel worker processes and
+  streamed back in order. A 4.8 GB, 1,500-session history now syncs in 3.8 s instead of 22.2 s; a
+  `--full` dry run of a real 290 MB history takes 0.25 s instead of 0.6 s.
+- **Redaction is twice as cheap.** Each secret pattern runs only on text that contains its prefix, and the
+  noise filters run only on text that can contain a tag.
+- **Empty transcripts are skipped once known.** A transcript with no conversation in it used to be
+  re-parsed on every run.
+
+### Stronger redaction
+- New formats: GitLab (`glpat-`), Stripe (`sk_live_`, `rk_test_`), npm (`npm_`), Groq (`gsk_`), Google
+  OAuth (`ya29.`), SendGrid, Telegram bot tokens, Slack and Discord webhooks, `Authorization: Basic`.
+- Passwords are caught at 6+ characters and with punctuation (`DB_PASSWORD=Sup3r$ecret!`); other named
+  secrets accept `. ~ ! @ # $ % ^ & * =` in their value. Access keys, private keys and credentials count as
+  secret names too.
+- A PEM private key cut off before its `END` line is redacted to the end of the message.
+- Memory descriptions are redacted before they are copied into the project note, and artifact links are
+  redacted too.
+- Sessions are re-parsed once so existing notes pick up the stronger redaction. Note names do not change.
+
+### Clearer output
+- A run prints where it synced, how many sessions were parsed, unchanged or kept, the time taken, and each
+  note it created (`+`) or updated (`~`), or "Vault is up to date". Bookkeeping files stay out of the list.
+- `-q` is short for `--quiet`.
+
+### More robust
+- One transcript the parser cannot handle is reported and retried next run; the rest of the sync completes.
+- Records of an unexpected shape (non-object lines, a string `message`, non-text blocks) are skipped.
+- An unreadable project folder is reported instead of stopping the sync.
+- A full disk or read-only vault ends with a one-line message, and Ctrl-C exits cleanly; finished notes
+  are kept and the next run picks up the rest.
+- Output never fails on a console that cannot show a character.
+
+### Added
+- 13 tests (50 in all): every redaction format in several surroundings, prose and code that must pass
+  through untouched, redaction idempotence, end-to-end checks for memory descriptions and artifact links,
+  odd records, a failing transcript, parallel parsing and the CLI report.
+
 ## 1.2.0 (2026-12-08)
 
 ### Fixes
