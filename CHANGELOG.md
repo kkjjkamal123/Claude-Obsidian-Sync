@@ -1,5 +1,45 @@
 # Changelog: sync_vault.py
 
+## 1.4.0 (2026-12-23)
+
+### Stronger redaction
+- **28 more key formats**, among them xAI, Google AI Studio (`AQ.`), Supabase (`sb_secret_`), Slack app tokens,
+  Stripe webhook secrets, PyPI, Docker Hub, DigitalOcean, Vercel, Notion, Atlassian, Sentry, HashiCorp Vault
+  and Twilio, plus PGP private key blocks.
+- Secrets in more places: escaped JSON (`\"api_key\": \"...\"`), `SOMETHING_KEY=` and `SOMETHING_PASS=`,
+  `--password value`, `curl -u user:password`, cookies, `://:password@` and `://token@` in URLs, quoted
+  passwords with any punctuation, and "the password is ..." in a sentence.
+- **Notes whose transcript is gone are redacted too.** The first sync after an update goes over every
+  generated note in the vault; before, only sessions still on disk picked up new formats.
+- Mentioning a `BEGIN PRIVATE KEY` line in a sentence no longer removes the rest of the message.
+
+### Nothing you write is lost
+- **Edits to a generated note used to be overwritten without a word** the next time its session, memory or
+  project changed. Your version is now saved in `Meta/Edited notes/` first.
+- A session whose note you made your own (by removing its tags) stays listed in Home and its project.
+
+### One note per session
+- A renamed session note is followed; it used to get a second copy under the old name.
+- A moved project folder, or a lost cache together with a changed title, no longer creates a second note.
+- A lost `cache.json` is rebuilt from the notes in the vault, so sessions whose transcript is gone stay listed.
+
+### Links and layout
+- Links in Home and project notes use the note's path, so memory notes of the same name in two projects each
+  open their own. Titles with `|` or brackets no longer break the link, and a session whose note you deleted
+  is listed by name without a dead link.
+- A code block cut off by truncation or an interrupted reply is closed, so the rest of the note renders normally.
+- Memory files with inline `tags: [a, b]` get one merged tag list instead of a second `tags` property.
+
+### More robust
+- **Half an emoji in a transcript stopped every sync** with a `UnicodeEncodeError`; it is now replaced with `?`.
+- A deeply nested damaged line or an odd message id is skipped instead of losing the whole session.
+- If the system kills a worker process (out of memory), the sync continues one transcript at a time.
+- "Vault is up to date" is shown whenever only the time stamp on Home moved.
+
+### Notes
+- Sessions are re-parsed once after the update. Note names do not change.
+- 20 more tests (70 in all).
+
 ## 1.3.0 (2026-12-15)
 
 ### Faster

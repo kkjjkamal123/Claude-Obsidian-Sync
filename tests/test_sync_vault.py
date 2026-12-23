@@ -330,6 +330,10 @@ class Memory(Base):
         self.assertIn("  - mine", text)
         self.assertIn("  - claude/memory", text)
 
+    def test_inline_tags_are_merged_into_one_list(self):
+        text = sv.add_vault_tags("---\nname: x\ntags: [mine, 'other']\n---\nbody\n", "alpha")
+        self.assertEqual(text, "---\nname: x\ntags:\n  - claude/memory\n  - project/alpha\n  - mine\n  - other\n---\nbody\n")
+
 
 class Redaction(unittest.TestCase):
     def test_patterns(self):
@@ -394,6 +398,34 @@ class RedactionCoverage(unittest.TestCase):
         "google-api": "AIza" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY",
         "anthropic": "sk-ant-api03-" + "Xy9_Zw8-Vu7Ts6Rq5Po4Nm3Lk2",
         "slack-bot": "xoxb-" + "123456789012-1234567890123-AbCdEfGh",
+        "slack-app": "xapp-" + "1-A0123456789-1234567890123-" + "0a1b" * 8,
+        "xai": "xai-" + "aB3d" * 20,
+        "perplexity": "pplx-" + "aB3d" * 12,
+        "replicate": "r8_" + "aB3d" * 9,
+        "tavily": "tvly-" + "dev-" + "aB3d" * 8,
+        "firecrawl": "fc-" + "0a1b2c3d" * 4,
+        "elevenlabs": "sk_" + "0a1b2c3d" * 6,
+        "twilio": "SK" + "0a1b2c3d" * 4,
+        "google-studio": "AQ." + "Ab8RN6" + "aB3d" * 11,
+        "google-client": "GOCSPX-" + "aB3d" * 7,
+        "stripe-webhook": "whsec_" + "aB3d" * 8,
+        "gitlab-trigger": "glptt-" + "0a1b" * 10,
+        "pypi": "pypi-" + "AgEIcHlwaS5vcmc" + "aB3d" * 20,
+        "docker": "dckr_pat_" + "aB3d" * 7,
+        "digitalocean": "dop_v1_" + "0a1b2c3d" * 8,
+        "shopify": "shpat_" + "0a1b2c3d" * 4,
+        "linear": "lin_api_" + "aB3d" * 10,
+        "notion": "ntn_" + "aB3d" * 11,
+        "figma": "figd_" + "aB3d" * 10,
+        "sentry": "sntrys_" + "aB3d" * 12,
+        "atlassian": "ATATT3" + "xFfGF0" + "aB3d" * 20,
+        "vault": "hvs." + "aB3d" * 10,
+        "postman": "PMAK-" + "0a1b2c3d" * 3 + "-" + "0a1b" * 8,
+        "supabase-secret": "sb_secret_" + "aB3d" * 8,
+        "neon": "npg_" + "aB3d" * 4,
+        "vercel": "vcp_" + "aB3d" * 14,
+        "resend": "re_" + "aB3d" * 2 + "_" + "aB3d" * 6,
+        "age": "AGE-SECRET-KEY-1" + "QPZRY9X8" * 7 + "GF",
     }
 
     def test_every_format_is_redacted_where_it_appears(self):
@@ -424,6 +456,40 @@ class RedactionCoverage(unittest.TestCase):
         for part in ("b3BlbnNzaC1rZXktdjEAAAAA", "QyNTUxOQAAACD"):
             self.assertNotIn(part, out)
 
+    def test_a_mention_of_a_key_header_does_not_swallow_the_reply(self):
+        out = sv.redact("Files that start with `-----BEGIN PRIVATE KEY-----` are keys. Keep them out of git.")
+        self.assertIn("are keys. Keep them out of git.", out)
+
+    def test_pgp_key_block(self):
+        out = sv.redact("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK----- done")
+        self.assertEqual(out, sv.REDACTED + " done")
+
+    def test_secrets_in_commands_headers_and_escaped_json(self):
+        long = "aB3d" * 6
+        for text, secret in ((f'{{\\"api_key\\": \\"{long}\\"}}', long),
+                             (f"ENCRYPTION_KEY={long}", long),
+                             (f"AccountKey={long}==", long),
+                             ("SMTP_PASS=hunter22x", "hunter22x"),
+                             ('password="a:b(c)d1"', "a:b(c)d1"),
+                             ("the wifi password is hunter22x", "hunter22x"),
+                             ("passphrase: hunter22x", "hunter22x"),
+                             ("tool --password hunter22x --verbose", "hunter22x"),
+                             (f"deploy --auth-token {long}", long),
+                             ("curl -s -u admin:hunter22x https://x.dev", "hunter22x"),
+                             (f"Cookie: session={long}", long),
+                             ("redis://:hunter22x@db.local:6379", "hunter22x"),
+                             (f"git clone https://{long}@git.example.com/x", long)):
+            out = sv.redact(text)
+            self.assertNotIn(secret, out, text)
+            self.assertIn(sv.REDACTED, out, text)
+            self.assertEqual(sv.redact(out), out, text)
+
+    def test_redaction_stays_fast_on_huge_odd_text(self):
+        start = time.monotonic()
+        for text in ("-" * 500_000 + " token password", "A_" * 250_000 + " _KEY secret _PASS", "--a-" * 100_000 + " token"):
+            sv.redact(text)
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_ordinary_text_and_code_are_untouched(self):
         for text in ("The password policy needs review before launch.",
                      "max_tokens = 4096 and temperature = 0.2",
@@ -432,7 +498,11 @@ class RedactionCoverage(unittest.TestCase):
                      "Session 0485ad9e-b7b8-4dd1-9c65-3352ca87a716 in /Users/me/Projects/app/main.py",
                      "Key insight: the token count was triple-counted.",
                      "https://example.com/docs/page?id=42",
-                     "They keyed the map by session id."):
+                     "They keyed the map by session id.",
+                     "The password is required, and the password is stored hashed.",
+                     "Run it with --token $API_TOKEN or --password <your password>.",
+                     "docker run -u 1000:1000 image", "first_pass = compute_all_values()",
+                     "re_compile_pattern and fc-cache -f"):
             self.assertEqual(sv.redact(text), text)
 
     def test_redaction_is_idempotent(self):
@@ -462,7 +532,179 @@ class RedactionInTheVault(Base):
         self.assertNotIn("Tk7Tk7Tk7", note)
 
 
+    def test_upgrade_redacts_notes_whose_source_is_gone(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser", reply="KEYHERE ok")
+        self.sync()
+        os.remove(p)
+        note = os.path.join(self.vault, "Sessions", "alpha", self.session_notes("alpha")[0])
+        key = "sb_secret_" + "aB3d" * 8                     # as left behind by an older version
+        text = slurp(note).replace("KEYHERE", key)
+        with open(note, "w") as f:
+            f.write(text)
+        os.remove(os.path.join(self.vault, ".sync", "notes.json"))
+        os.utime(note, (1, 1))
+        with open(os.path.join(self.vault, ".sync", "state.json"), "w") as f:
+            f.write("{}")
+        self.sync()
+        self.assertEqual(slurp(note), text.replace(key, sv.REDACTED))
+
+
+class HandEdits(Base):
+    def edit(self, *parts):
+        path = os.path.join(self.vault, *parts)
+        with open(path, "a") as f:
+            f.write("\nMy own remark.\n")
+        return path
+
+    def copies(self):
+        return [p for p in tree(self.vault) if p.startswith(os.path.join("Meta", "Edited notes"))]
+
+    def test_edited_note_is_kept_before_it_is_refreshed(self):
+        name = "2026-11-01 Please build the telemetry parser.md"
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        self.edit("Sessions", "alpha", name)
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser", reply="A longer reply.")
+        self.sync()
+        self.assertIn("A longer reply.", self.read("Sessions", "alpha", name))
+        self.assertEqual(len(self.copies()), 1)
+        self.assertIn("My own remark.", self.read(self.copies()[0]))
+        self.sync()
+        self.assertEqual(len(self.copies()), 1)
+
+    def test_edit_made_before_the_upgrade_is_kept(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        os.remove(os.path.join(self.vault, ".sync", "notes.json"))       # as left by 1.3.0
+        later = time.time() + 60
+        os.utime(self.edit("Projects", "alpha.md"), (later, later))
+        self.sync()
+        self.assertEqual(len(self.copies()), 1)
+        self.assertNotIn("My own remark.", self.read("Projects", "alpha.md"))
+
+    def test_unedited_notes_make_no_copies(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.memory("C--CLAUDE-PROJECTS-alpha", "note.md", "parser-rules")
+        self.sync()
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser", reply="A longer reply.")
+        self.memory("C--CLAUDE-PROJECTS-alpha", "note.md", "parser-rules", body="Changed.")
+        self.sync()
+        self.sync(full=True)
+        self.assertEqual(self.copies(), [])
+
+    def test_note_made_ones_own_stays_listed(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        note = os.path.join(self.vault, "Sessions", "alpha", self.session_notes("alpha")[0])
+        with open(note, "w") as f:
+            f.write("entirely mine\n")
+        os.utime(p, (time.time() + 5, time.time() + 5))
+        self.sync()
+        self.assertEqual(slurp(note), "entirely mine\n")
+        self.assertIn("telemetry parser", self.read("Projects", "alpha.md"))
+
+
+class OneNotePerSession(Base):
+    def test_renamed_note_is_followed(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        folder = os.path.join(self.vault, "Sessions", "alpha")
+        os.rename(os.path.join(folder, self.session_notes("alpha")[0]), os.path.join(folder, "Parser work.md"))
+        os.utime(p, (time.time() + 5, time.time() + 5))
+        self.sync()
+        self.assertEqual(self.session_notes("alpha"), ["Parser work.md"])
+        self.assertIn("[[Sessions/alpha/Parser work\\|", self.read("Projects", "alpha.md"))
+
+    def test_moved_project_folder_keeps_the_note(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        new = os.path.join(self.claude, "C--CLAUDE-PROJECTS-renamed")
+        os.rename(os.path.dirname(p), new)
+        s = self.sync()
+        self.assertEqual((s["sessions"], len(self.session_notes("alpha"))), (1, 1))
+        self.assertFalse(os.path.exists(os.path.join(self.vault, "Sessions", "renamed")))
+
+    def test_lost_cache_with_a_new_title_and_a_gone_transcript(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Initial request about sensors")
+        gone = self.transcript("C--CLAUDE-PROJECTS-alpha", "s2", 'Say "hello" to the old machine', day="2026-11-02")
+        self.sync()
+        before = self.session_notes("alpha")
+        os.remove(gone)
+        os.remove(os.path.join(self.vault, ".sync", "cache.json"))
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Initial request about sensors", title="A brand new title")
+        s = self.sync()
+        self.assertEqual(self.session_notes("alpha"), before)
+        self.assertEqual(s["sessions"], 2)
+        self.assertIn('Say "hello" to the old machine', self.read("Projects", "alpha.md"))
+        self.assertEqual(self.sync()["sessions"], 2)
+
+    def test_deleted_note_leaves_no_dead_link(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        self.sync()
+        os.remove(p)
+        os.remove(os.path.join(self.vault, "Sessions", "alpha", self.session_notes("alpha")[0]))
+        self.sync()
+        self.assertIn("| Please build the telemetry parser |", self.read("Projects", "alpha.md"))
+        self.assertNotIn("[[Sessions/", self.read("Projects", "alpha.md") + self.read("Home.md"))
+
+
+class Links(Base):
+    def test_same_memory_name_in_two_projects_links_to_its_own(self):
+        for project in ("alpha", "beta"):
+            self.memory(f"C--CLAUDE-PROJECTS-{project}", "f.md", "feedback")
+        self.sync()
+        for project in ("alpha", "beta"):
+            self.assertIn(f"[[Memory/{project}/feedback|feedback]]", self.read("Projects", project + ".md"))
+
+    def test_title_characters_that_break_a_link(self):
+        self.memory("C--CLAUDE-PROJECTS-alpha", "f.md", "a [b] | c")
+        self.sync()
+        self.assertIn("|a b c]]", self.read("Projects", "alpha.md").replace("  ", " ").replace("  ", " "))
+
+    def test_unclosed_code_fence_is_closed(self):
+        for text in ("Look:\n```py\n" + "x = 1\n" * 2000, "Look:\n```sh\nls"):
+            self.assertEqual(sv.close_fence(sv.truncate(text)), sv.truncate(text))
+            self.assertIn("\n```", sv.truncate(text)[10:])
+        for text in ("```\na\n```", "````md\n```\na\n```\n````", "use ```x``` here", "plain"):
+            self.assertEqual(sv.truncate(text), text)
+
+
 class Robustness(Base):
+    def test_half_an_emoji_does_not_stop_the_sync(self):
+        self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Fix the emoji \ud83d bug please", title="Emoji \ud83d bug title")
+        self.assertEqual(self.sync()["code"], 0)
+        self.assertIn("Fix the emoji ? bug please", self.read("Sessions", "alpha", self.session_notes("alpha")[0]))
+
+    def test_one_damaged_line_does_not_lose_the_session(self):
+        p = self.transcript("C--CLAUDE-PROJECTS-alpha", "s1", "Please build the telemetry parser")
+        with open(p, "a") as f:
+            f.write("[" * 200_000 + "\n" + "\0" * 5000 + "\n" + json.dumps({"type": "assistant", "message": {
+                "id": ["odd"], "usage": {"output_tokens": 5}, "content": "Still here."}}) + "\n" + '{"type": "user", "mess')
+        s = self.sync()
+        self.assertEqual((s["parsed"], s["stderr"]), (1, ""))
+        self.assertIn("Still here.", self.read("Sessions", "alpha", self.session_notes("alpha")[0]))
+
+    def test_a_killed_worker_does_not_stop_the_sync(self):
+        import concurrent.futures as cf
+
+        class Dying:
+            def __init__(self, *a):
+                pass
+
+            def map(self, fn, paths):
+                yield fn(paths[0])
+                raise cf.BrokenExecutor("killed")
+
+            def shutdown(self, **kw):
+                pass
+        jobs = [(self.transcript("C--CLAUDE-PROJECTS-alpha", f"s{i}", f"Please build feature number {i}"), 1) for i in range(3)]
+        old, sv.PARALLEL_BYTES, real, cf.ProcessPoolExecutor = sv.PARALLEL_BYTES, 0, cf.ProcessPoolExecutor, Dying
+        try:
+            titles = [p["title"] for p, _ in sv.parse_many(jobs)]
+        finally:
+            sv.PARALLEL_BYTES, cf.ProcessPoolExecutor = old, real
+        self.assertEqual(titles, [f"Please build feature number {i}" for i in range(3)])
+
     def test_odd_records_are_skipped_not_fatal(self):
         d = os.path.join(self.claude, "C--CLAUDE-PROJECTS-alpha")
         os.makedirs(d)

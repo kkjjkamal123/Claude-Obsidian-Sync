@@ -5,7 +5,7 @@ Your Claude Code history, as an Obsidian vault you can browse, search and link.
 `sync_vault.py` reads every session transcript and memory file Claude Code keeps on disk and turns them
 into clean, linked notes: one per conversation, one per project, and a dashboard that ties them together.
 It is a single Python file with no dependencies, it redacts secrets before anything reaches the vault, and
-it never deletes or overwrites a note you wrote yourself.
+it keeps everything you write: your own notes are left alone, and edits to generated notes are saved.
 
 ## What you get
 
@@ -66,8 +66,8 @@ Synced ~/Claude-Obsidian-Sync/ClaudeVault
 - **Incremental.** Transcripts whose size and modification time are unchanged are skipped, and so are
   transcripts known to hold no conversation. A sync after a session takes a fraction of a second.
 - **Every core on big jobs.** A first sync, `--full` or a parser upgrade parses transcripts in parallel and
-  streams the results in order. A 4.8 GB synthetic history of 1,500 sessions syncs in under 4 seconds on a
-  10-core Mac, and an unchanged re-run of it finishes in under 0.1 seconds.
+  streams the results in order. A 5 GB synthetic history of 1,500 sessions syncs in 17 seconds on a 10-core
+  Mac that is busy with other work, and an unchanged re-run of it finishes in 0.1 seconds.
 - **Cheap redaction.** Each secret pattern runs only on text that contains its prefix.
 
 ## Safety guarantees
@@ -75,12 +75,17 @@ Synced ~/Claude-Obsidian-Sync/ClaudeVault
 - Nothing in the vault is ever deleted.
 - A note is only replaced if this script generated it (its frontmatter has a `claude/...` tag). A
   hand-written note with a clashing name is left alone and reported.
-- A session keeps its note name forever, even if its title changes or the cache is lost. Two sessions
-  never share a note.
+- Edits you make to a generated note are kept: when the sync refreshes that note, your version is saved in
+  `Meta/Edited notes/` first (with secrets redacted).
+- A session keeps its one note, even if its title changes, its project folder moves or the cache is lost.
+  Rename a session note inside its folder and the sync follows the new name. Two sessions never share a note.
+- Links in Home and the project notes always lead to the right note, also when two projects have a note of
+  the same name.
 - Sessions whose transcript is gone (another machine, or cleaned up by Claude Code) stay listed in Home
   and their project note.
 - Writes are atomic (temp file plus rename), never follow a symlink and never land outside the vault.
-- One transcript the parser cannot read is reported and retried next run; the rest of the sync completes.
+- Damaged lines in a transcript are skipped and the rest of it is kept. A transcript that cannot be read at
+  all is reported and retried next run; the rest of the sync completes.
 - One sync at a time: a PID-aware lock in `.sync/sync.lock`, only taken over if its owner has exited.
 
 ## Secret redaction
@@ -88,15 +93,20 @@ Synced ~/Claude-Obsidian-Sync/ClaudeVault
 Secrets are replaced with `«redacted-secret»` in prompts, replies, titles, artifact links and memory files
 before anything is written. Covered formats:
 
-- **API keys:** Anthropic and OpenAI (`sk-`, `sk-proj-`), Meko (`mko_`), NVIDIA (`nvapi-`), Hugging
-  Face (`hf_`), Groq (`gsk_`), Google (`AIza`, `ya29.`), Stripe (`sk_live_`, `rk_test_`), SendGrid,
-  Supabase (`sbp_`), AWS key IDs (`AKIA`, `ASIA`)
-- **Code hosting:** GitHub (`ghp_`, `gho_`, `github_pat_` and the rest), GitLab (`glpat-`), npm (`npm_`)
+- **AI services:** Anthropic and OpenAI (`sk-`, `sk-proj-`), Google (`AIza`, `AQ.`), xAI, Groq, NVIDIA,
+  Hugging Face, Perplexity, Replicate, ElevenLabs, Tavily, Firecrawl, Meko
+- **Cloud and services:** AWS key IDs, Google OAuth, DigitalOcean, Vercel, Netlify, Supabase, Neon, Stripe
+  keys and webhook secrets, Shopify, Twilio, SendGrid, Resend, Sentry, HashiCorp Vault
+- **Code and work tools:** GitHub, GitLab, npm, PyPI, Docker Hub, Atlassian, Linear, Notion, Figma, Postman
 - **Chat:** Slack tokens and webhooks, Discord webhooks, Telegram bot tokens
-- **Credentials:** PEM private keys (including ones cut off mid-paste), JWTs, `Bearer` and `Basic`
-  authorization headers, `user:password@` in URLs
-- **Named values:** any `NAME=value` or `"name": "value"` whose name mentions an API key, access key,
-  private key, secret, token, credential or password
+- **Credentials:** PEM and PGP private keys (including ones cut off mid-paste), age keys, JWTs, `Bearer` and
+  `Basic` authorization headers, cookies, `user:password@` and `token@` in URLs, `curl -u user:password`
+- **Named values:** `NAME=value`, `"name": "value"` (also as escaped JSON) and `--name value` whose name
+  mentions an API key, access key, private key, secret, token, credential or password; `SOMETHING_KEY=` and
+  `SOMETHING_PASS=`; and "the password is ..." in a sentence
+
+When an update adds formats, the next sync applies them to every note already in the vault, including notes
+whose transcript is gone.
 
 The suite in `tests/` checks every format in several surroundings, checks that everyday prose and code
 pass through untouched, and checks end to end that a key never lands anywhere in the vault. Redaction is
@@ -121,7 +131,7 @@ The lock makes overlapping runs safe. Run `/hooks` in Claude Code to confirm it 
 python3 -m unittest discover -s tests -v
 ```
 
-50 tests, all in temporary directories: the real vault and `~/.claude` are never touched.
+70 tests, all in temporary directories: the real vault and `~/.claude` are never touched.
 
 ## Releases
 
